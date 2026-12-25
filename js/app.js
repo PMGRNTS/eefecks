@@ -1,5 +1,5 @@
 {
-const E = window.SFXEngine, G = window.SFXGen;
+const E = window.SFXEngine, G = window.SFXGen, GD = window.SFXGodot;
 const $ = s => document.querySelector(s);
 const clamp = (x, a, b) => x < a ? a : x > b ? b : x;
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -40,7 +40,7 @@ const PM = {
   compThr: p('Threshold', -40, 0, 'lin', 'dB', 0.1), compRatio: p('Ratio', 1, 20, 'log', ':1'), compAtk: p('Attack', 0.1, 100, 'log', 'ms'), compRel: p('Release', 10, 1000, 'log', 'ms'),
   echoMix: p('Echo', 0, 1, 'lin', '%'), echoTime: p('Time', 10, 1000, 'log', 'ms'), echoFb: p('Feedback', 0, 0.9, 'lin', '%'),
   revMix: p('Reverb', 0, 1, 'lin', '%'), revSize: p('Size', 0, 1, 'lin', '%'), revDamp: p('Damping', 0, 1, 'lin', '%'), revPre: p('Pre-delay', 0, 200, 'pow', 'ms'),
-  width: p('Width', 0, 2, 'lin', '%'), norm: p('Peak', -24, 0, 'lin', 'dB', 0.1),
+  width: p('Width', 0, 2, 'lin', '%'), norm: p('Peak limit', -24, 0, 'lin', 'dB', 0.1), loud: p('Loudness', -36, -6, 'lin', 'LUFS', 0.1),
   loopStart: p('Loop start', 0, 6000, 'pow', 'ms'), loopLen: p('Loop length', 50, 8000, 'pow', 'ms'), loopXf: p('Crossfade', 1, 2000, 'pow', 'ms')
 };
 const OPTS = {
@@ -52,7 +52,8 @@ const OPTS = {
   fModShape: [['sine', 'Sine'], ['wander', 'Wander'], ['step', 'Step']],
   vibShape: [['sine', 'Sine'], ['wander', 'Wander']],
   pShape: [['click', 'Click'], ['noise', 'Noise'], ['tone', 'Tone']],
-  dir: [['fwd', 'Forward'], ['rev', 'Reversed']]
+  dir: [['fwd', 'Forward'], ['rev', 'Reversed']],
+  level: [['loud', 'Match loudness'], ['peak', 'Peak only']]
 };
 const SRC = {
   osc: ['seg:wave', 'f0', 'f1', 'sweep', 'sweepCurve', 'jumpT', 'jumpSemi', 'pw'],
@@ -72,7 +73,7 @@ const LSEC = t => [['Source', SRC[t]]].concat(EXTRA[t] || [],
   [['Envelope', ['seg:dir', 'atk', 'hold', 'dec', 'curve']], ['Filter', ['seg:fType', 'cut', 'q', 'fEnv', 'fEnvT', 'seg:fModShape', 'fMod', 'fModRate']], ['Tremolo', ['seg:tremShape', 'trem', 'tremRate']],
    ['Grit', ['drive', 'bits', 'ds']], ['Repeat', ['rep', 'repInt', 'repDecay', 'repPitch', 'repJit']], ['Mix', ['gain', 'pan', 'delay']]]);
 const MSEC = [['Character', ['pitch', 'time', 'gain', 'drive']], ['Tone', ['lowcut', 'highcut']], ['Dynamics', ['compThr', 'compRatio', 'compAtk', 'compRel']],
-  ['Echo', ['echoMix', 'echoTime', 'echoFb', 'tog:echoPP']], ['Space', ['revMix', 'revSize', 'revDamp', 'revPre']], ['Output', ['width', 'norm', 'tog:mono']],
+  ['Echo', ['echoMix', 'echoTime', 'echoFb', 'tog:echoPP']], ['Space', ['revMix', 'revSize', 'revDamp', 'revPre']], ['Output', ['width', 'seg:level', 'loud', 'norm', 'tog:mono']],
   ['Loop', ['tog:loop', 'loopStart', 'loopLen', 'loopXf']]];
 const TOGL = { echoPP: 'Ping-pong', mono: 'Mono output', loop: 'Seamless loop' };
 const UX = { vamt: p('Amount', 0, 1, 'lin', '%'), vn: p('Takes', 2, 9, 'lin', 'n', 1), rpm: p('Fire rate', 60, 1200, 'lin', 'rpm', 10), shots: p('Shots', 2, 16, 'lin', 'n', 1) };
@@ -84,7 +85,7 @@ const sg = v => (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v);
 function fmt(v, u) {
   switch (u) {
     case 'Hz': return hz(v); case 'ms': return ms(v);
-    case 'dB': return sg(+v.toFixed(1)) + ' dB'; case '%': return Math.round(v * 100) + '%';
+    case 'dB': return sg(+v.toFixed(1)) + ' dB'; case 'LUFS': return sg(+v.toFixed(1)) + ' LUFS'; case '%': return Math.round(v * 100) + '%';
     case 'pan': return Math.abs(v) < 0.01 ? 'C' : (v < 0 ? 'L' : 'R') + Math.round(Math.abs(v) * 100);
     case 'st': return sg(Math.round(v * 10) / 10) + ' st'; case 'oct': return sg(+v.toFixed(1)) + ' oct';
     case 'bits': return v < 1 ? 'Off' : v + '-bit'; case 'x': return v.toFixed(2) + '×'; case 'xi': return '×' + v;
@@ -120,6 +121,8 @@ const store = {
 function cleanSound(o) {
   if (!o || !Array.isArray(o.layers)) throw new Error('Not an eefecks preset');
   const s = E.newSound(o);
+  // sounds from before loudness matching join it, unless their peak was set by hand
+  if (!(o.master && o.master.level)) { s.master.level = s.master.norm === E.MASTER.norm ? 'loud' : 'peak'; s.master.loud = G.target(s.cat); }
   s.layers = o.layers.filter(l => l && E.TYPE_DEFAULTS[l.type]).map(l => E.newLayer(l.type, Object.assign({}, l, { id: undefined })));
   s.layers.forEach(l => { if (!l.id) l.id = E.newLayer(l.type).id; });
   s.seed = (s.seed >>> 0) || 1;
@@ -185,7 +188,8 @@ function buildLayers() {
 }
 function buildMaster() {
   const m = S.sound.master;
-  $('#master').innerHTML = MSEC.map(([h, keys]) => `<h3>${h}</h3>${keys.map(k => k.startsWith('tog:') ?
+  $('#master').innerHTML = MSEC.map(([h, keys]) => `<h3>${h}</h3>${keys.filter(k => k !== 'loud' || m.level === 'loud').map(k => k.startsWith('seg:') ?
+    seg('m', 'm', k.slice(4), OPTS[k.slice(4)], m[k.slice(4)]) : k.startsWith('tog:') ?
     `<label class="chk"><input type="checkbox" data-s="m" data-k="${k.slice(4)}" ${m[k.slice(4)] ? 'checked' : ''}> ${TOGL[k.slice(4)]}</label>` :
     ctl('m', 'm', k, PM[k], m[k])).join('')}`).join('');
 }
@@ -329,7 +333,7 @@ function drawLanes() {
 function readout() {
   const r = S.res, db = x => x > 0 ? (20 * Math.log10(x)).toFixed(1) : '−∞';
   const on = S.sound.layers.filter(l => l.on).length;
-  $('#ro').innerHTML = `<span>Peak <b>${db(r.peak).replace('-', '−')} dBFS</b></span><span>Loudest 100 ms <b>${db(r.rms).replace('-', '−')} dB RMS</b></span><span>Length <b>${ms(r.duration * 1000)}</b></span><span>Layers <b>${on}/${S.sound.layers.length}</b></span><span>${r.mono ? 'Mono' : 'Stereo'}</span>${r.loop ? '<span><b>Loop</b></span>' : ''}`;
+  $('#ro').innerHTML = `<span>Peak <b>${db(r.peak).replace('-', '−')} dBFS</b></span><span title="Loudest 100 ms, weighted for hearing">Loudness <b>${isFinite(r.loud) ? r.loud.toFixed(1).replace('-', '−') : '−∞'} LUFS</b></span>${r.limit >= 0.5 ? `<span>Limiting <b>${r.limit.toFixed(1)} dB</b></span>` : ''}<span>Length <b>${ms(r.duration * 1000)}</b></span><span>Layers <b>${on}/${S.sound.layers.length}</b></span><span>${r.mono ? 'Mono' : 'Stereo'}</span>${r.loop ? '<span><b>Loop</b></span>' : ''}`;
 }
 
 /* ---------- audio ---------- */
@@ -381,7 +385,7 @@ function varsDirty() {
   };
   setTimeout(step, 300);
 }
-function makeVar(i) { if (!S.vars[i]) { const vs = E.vary(S.sound, S.vbase + i + 1, S.vamt); S.vars[i] = { sound: vs, res: E.render(vs, { sr: 48000 }) }; } return S.vars[i]; }
+function makeVar(i) { if (!S.vars[i]) { const vs = E.vary(S.sound, S.vbase + i + 1, S.vamt, S.res.loud); S.vars[i] = { sound: vs, res: E.render(vs, { sr: 48000 }) }; } return S.vars[i]; }
 function drawTile(i) {
   const t = document.querySelector(`.tile[data-vi="${i}"] canvas`); if (!t) return;
   const d = sizeCanvas(t), g = t.getContext('2d'); g.fillStyle = '#0c0d0f'; g.fillRect(0, 0, t.width, t.height);
@@ -429,15 +433,55 @@ async function offer(name, data) {
   } catch (e) { toast('Downloads are not available in this view'); }
 }
 function offerAudio(files, zipName) { return !DL && files.length === 1 ? offer(files[0].name, files[0].data) : offer(zipName, E.zip(files)); }
-const wav = s => E.encodeWav(E.render(s, { sr: S.xsr }), { bits: S.xbits });
+const enc = res => E.encodeWav(res, { bits: S.xbits });
+const wav = s => enc(E.render(s, { sr: S.xsr }));
+/* the sound itself, then its variations held to the same loudness */
+function takes(n) {
+  const first = E.render(S.sound, { sr: S.xsr }), out = [enc(first)];
+  for (let i = 0; i < n; i++) out.push(wav(E.vary(S.sound, S.vbase + i + 1, S.vamt, first.loud)));
+  return out;
+}
 function exportWav() { toast('Rendering…'); setTimeout(() => { const n = slug(S.sound.name); offerAudio([{ name: n + '.wav', data: wav(S.sound) }], n + '_wav.zip'); }, 30); }
 function exportPack() {
   toast('Rendering ' + (S.vn + 1) + ' takes…');
   setTimeout(() => {
-    const n = slug(S.sound.name), files = [{ name: n + '_01.wav', data: wav(S.sound) }];
-    for (let i = 0; i < S.vn; i++) files.push({ name: n + '_' + String(i + 2).padStart(2, '0') + '.wav', data: wav(E.vary(S.sound, S.vbase + i + 1, S.vamt)) });
+    const n = slug(S.sound.name), files = takes(S.vn).map((data, i) => ({ name: n + '_' + String(i + 1).padStart(2, '0') + '.wav', data }));
     offer(n + '_variations.zip', E.zip(files));
   }, 30);
+}
+/* ---------- Godot ---------- */
+let gdir = null, gbusy = false;
+function godotUI() {
+  const ok = GD.supported();
+  $('#xgodot').textContent = ok ? 'Send to Godot' : 'Download for Godot (.zip)';
+  $('#gpick').hidden = !ok; $('#gpick').textContent = gdir ? 'Change' : 'Choose folder';
+  $('#gdir').hidden = !ok; $('#gdir').textContent = gdir ? 'Folder: ' + gdir.name : 'No folder chosen yet';
+}
+async function pickGodot() {
+  try { gdir = await GD.pick(); godotUI(); return true; }
+  catch (e) { if (e && e.name === 'AbortError') return false; throw e; }
+}
+async function exportGodot() {
+  if (gbusy) return; gbusy = true;
+  try {
+    // the browser only shows its folder and permission prompts straight after a click, so ask before rendering
+    let dir = null;
+    if (GD.supported()) {
+      try {
+        if (!gdir && !(await pickGodot())) return;
+        if (!(await GD.allowed(gdir))) { toast('The browser was not allowed to write to ' + gdir.name); return; }
+        dir = gdir;
+      } catch (e) { if (!e || e.name !== 'SecurityError') throw e; } // embedded views block folder access: use the zip
+    }
+    flush(); toast('Rendering…'); await new Promise(r => setTimeout(r, 30));
+    const n = slug(S.sound.name), loop = !!S.sound.master.loop, lay = GD.layout(n, takes(loop ? 0 : S.vn), loop);
+    if (!dir) { offer(n + '_godot.zip', E.zip(GD.zipFiles(lay))); return; }
+    const r = await GD.send(dir, lay);
+    toast(r.foreign ? `Wrote the takes, but left ${n}.tres alone: it is not a randomizer` : (r.updated ? 'Updated ' : 'Added ') + r.path + (r.stale ? `. ${r.stale} older take${r.stale > 1 ? 's' : ''} left there, unused` : ''));
+  } catch (e) {
+    if (e && e.name === 'NotFoundError') { gdir = null; godotUI(); toast('That folder is gone. Choose it again.'); }
+    else toast('Could not write to the folder: ' + (e && e.message || e));
+  } finally { gbusy = false; }
 }
 async function engineSource() {
   const el = document.getElementById('engine-src');
@@ -446,7 +490,7 @@ async function engineSource() {
 }
 async function exportKit() {
   const all = {}, add = s => { let k = slug(s.name), j = 2; while (all[k]) k = slug(s.name) + '_' + j++; all[k] = s; };
-  add(S.sound); lib.forEach(add);
+  add(S.sound); lib.forEach(s => add(cleanSound(s)));
   const json = JSON.stringify(all, null, 1);
   let engine;
   try { engine = await engineSource(); } catch (e) { toast('Could not read the engine file'); return; }
@@ -536,7 +580,7 @@ document.addEventListener('dblclick', e => {
   const el = e.target; if (el.type !== 'range' || !el.dataset.k || el.dataset.s === 'u') return;
   const { s, i, k } = el.dataset;
   let def;
-  if (s === 'm') def = E.MASTER[k]; else { const l = S.sound.layers.find(x => x.id === i); def = (E.TYPE_DEFAULTS[l.type][k] ?? E.COMMON[k]); }
+  if (s === 'm') def = k === 'loud' ? G.target(S.sound.cat) : E.MASTER[k]; else { const l = S.sound.layers.find(x => x.id === i); def = (E.TYPE_DEFAULTS[l.type][k] ?? E.COMMON[k]); }
   if (def == null) return;
   const d = s === 'm' ? PM[k] : pdef(S.sound.layers.find(x => x.id === i).type, k); el.value = toX(d, def); dragSnap = false; setVal(el); dragSnap = false;
   if (s === 'm') S.sound.master[k] = def; else S.sound.layers.find(x => x.id === i)[k] = def;
@@ -547,6 +591,7 @@ document.addEventListener('click', e => {
   if (t.dataset.g) return generate(t.dataset.g);
   if (t.closest('.seg[data-k]') && t.dataset.v) {
     const sg2 = t.closest('.seg'), { s, i, k } = sg2.dataset; snap();
+    if (s === 'm') { S.sound.master[k] = t.dataset.v; buildMaster(); doRender(); if (S.auto) play(); return; }
     const l = S.sound.layers.find(x => x.id === i); l[k] = t.dataset.v;
     sg2.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b === t)));
     t.closest('.layer').querySelector('.sum').textContent = summary(l);
@@ -570,7 +615,7 @@ document.addEventListener('click', e => {
   if (t.closest('#xbits')) { S.xbits = +t.dataset.v; setSeg('#xbits', S.xbits); return; }
   if (t.classList.contains('tile')) {
     const i = +t.dataset.vi, v = makeVar(i);
-    if (e.target.dataset.use) { snap(); S.sound = JSON.parse(JSON.stringify(v.sound)); S.sound.name = S.sound.name.replace(/ \(take \d+\)$/, '') + ' (take ' + (i + 1) + ')'; afterLoad(true); play(); }
+    if (e.target.dataset.use) { snap(); const { level, loud } = S.sound.master; S.sound = JSON.parse(JSON.stringify(v.sound)); Object.assign(S.sound.master, { level, loud }); S.sound.name = S.sound.name.replace(/ \(take \d+\)$/, '') + ' (take ' + (i + 1) + ')'; afterLoad(true); play(); }
     else { try { playRes(v.res, 0, false); } catch (er) {} }
     return;
   }
@@ -588,6 +633,8 @@ document.addEventListener('click', e => {
     case 'xwav': return exportWav();
     case 'xpack': return exportPack();
     case 'xkit': return exportKit();
+    case 'xgodot': return exportGodot();
+    case 'gpick': return pickGodot().catch(e => toast('This view cannot open folders. Send to Godot downloads a .zip instead.'));
     case 'xcopy': { const j = JSON.stringify(S.sound, null, 1); const ok = () => toast('Preset JSON copied'); try { navigator.clipboard.writeText(j).then(ok, () => openModal(j, false)); } catch (er) { openModal(j, false); } return; }
     case 'ximp': return openModal('', true);
     case 'mclose': return closeModal();
@@ -615,7 +662,8 @@ function start(data) {
   if (!s) s = store.get('eefecks.cur', null) || store.get('sfxforge.cur', null);
   try { S.sound = s ? cleanSound(s) : null; } catch (e) { S.sound = null; }
   if (!S.sound) S.sound = G.generate('rifle', 20261121);
-  buildGens(); buildLib(); buildUX();
+  buildGens(); buildLib(); buildUX(); godotUI();
+  if (GD.supported()) GD.recall().then(d => { if (d && !gdir) { gdir = d; godotUI(); } });
   $('#vol').style.setProperty('--p', '70%');
   afterLoad(false); updUndo();
   ro.observe($('#fig'));
