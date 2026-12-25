@@ -625,13 +625,19 @@
     } }
   ];
 
+  /* loudness targets (LUFS, loudest 100 ms) that make a finished mix out of the groups: weapons and hit feedback
+     lead, footsteps and interface sit under them, loops stay in the background */
+  var TARGETS = { Weapons: -15, Feedback: -16, Abilities: -16, Creatures: -18, World: -19, Interface: -19, Movement: -22, Loops: -24 };
+  function find(id) { return LIST.filter(function (x) { return x.id === id; })[0]; }
+  function target(id) { var g = find(id); return g ? TARGETS[g.group] : E.MASTER.loud; }
+
   function generate(id, seed) {
-    var g = LIST.filter(function (x) { return x.id === id; })[0] || LIST[0];
+    var g = find(id) || LIST[0];
     var r = E.rng(seed), d = g.fn(H(r));
     d.layers.forEach(function (l) { if (l.f1 === 1) l.f1 = l.f0; });
-    return E.newSound({ name: d.name || g.label, cat: g.id, seed: seed, layers: d.layers, master: d.master });
+    return E.newSound({ name: d.name || g.label, cat: g.id, seed: seed, layers: d.layers, master: Object.assign({ level: 'loud', loud: target(g.id) }, d.master) });
   }
-  var api = { LIST: LIST, generate: generate };
+  var api = { LIST: LIST, TARGETS: TARGETS, target: target, generate: generate };
   root.SFXGen = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof self !== 'undefined' ? self : this);

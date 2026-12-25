@@ -1,5 +1,5 @@
 /* eefecks engine — deterministic layered sound synthesis in plain JS.
-   render(sound, {sr}) -> {L, R, sr, spans, peak, rms}. No dependencies. */
+   render(sound, {sr}) -> {L, R, sr, spans, peak, rms, loud, limit}. No dependencies. */
 (function (root) {
   'use strict';
   var TAU = Math.PI * 2;
@@ -40,7 +40,7 @@
     compThr: 0, compRatio: 1, compAtk: 2, compRel: 120,
     revMix: 0, revSize: 0.5, revDamp: 0.5, revPre: 10,
     echoMix: 0, echoTime: 180, echoFb: 0.3, echoPP: true,
-    width: 1, norm: -1, mono: false,
+    width: 1, level: 'peak', norm: -1, loud: -18, mono: false,
     loop: false, loopStart: 300, loopLen: 2000, loopXf: 200
   };
   var uid = 0;
@@ -342,6 +342,96 @@
     }
   }
 
+  /* ---------- loudness ---------- */
+  function kWeight(sr) { // ITU-R BS.1770 K-weighting (head shelf + low cut) for any sample rate
+    var K = Math.tan(Math.PI * 1681.974450955533 / sr), Q = 0.7071752369554196, Vh = Math.pow(10, 3.999843853973347 / 20), Vb = Math.pow(Vh, 0.4996667741545416);
+    var a0 = 1 + K / Q + K * K;
+    var K2 = Math.tan(Math.PI * 38.13547087602444 / sr), Q2 = 0.5003270373238773, c0 = 1 + K2 / Q2 + K2 * K2;
+    return [(Vh + Vb * K / Q + K * K) / a0, 2 * (K * K - Vh) / a0, (Vh - Vb * K / Q + K * K) / a0, 2 * (K * K - 1) / a0, (1 - K / Q + K * K) / a0,
+      2 * (K2 * K2 - 1) / c0, (1 - K2 / Q2 + K2 * K2) / c0];
+  }
+  /* K-weighted level (LUFS) of the loudest 100 ms. Shorter sounds are averaged over the full 100 ms, as the ear does.
+     Loops are measured as they repeat, so the result does not depend on where the loop starts. */
+  function loudness(L, R, sr, loop) {
+    var n = L.length, W = Math.max(1, Math.round(0.1 * sr)), pre = loop ? Math.max(W, Math.round(0.2 * sr)) : 0, c = kWeight(sr);
+    var e = new Float64Array(W), w = 0, acc = 0, best = 0, chans = [L, R], z = [new Float64Array(4), new Float64Array(4)];
+    for (var i = 0; i < pre + n; i++) {
+      var j = loop ? (((i - pre) % n) + n) % n : i, p = 0;
+      for (var k = 0; k < 2; k++) {
+        var s = z[k], x = chans[k][j], y = c[0] * x + s[0];
+        s[0] = c[1] * x - c[3] * y + s[1]; s[1] = c[2] * x - c[4] * y;
+        var v = y + s[2]; s[2] = -2 * y - c[5] * v + s[3]; s[3] = y - c[6] * v;
+        p += v * v;
+      }
+      acc += p - e[w]; e[w] = p; if (++w === W) w = 0;
+      if (i >= pre && acc > best) best = acc;
+    }
+    return best > 0 ? -0.691 + 10 * Math.log10(best / W) : -Infinity;
+  }
+
+  /* gain needed at each sample to keep the signal, including peaks between samples, under the ceiling */
+  var ISP = [0.25, 0.5, 0.75].map(function (f) {
+    var t = []; for (var k = -5; k <= 6; k++) { var d = k - f; t.push(Math.sin(Math.PI * d) / (Math.PI * d) * (0.5 + 0.5 * Math.cos(Math.PI * d / 6.5))); } return t;
+  });
+  function peakMap(L, R, loop) {
+    var n = L.length, out = new Float32Array(n), pk = 0, i, k, f;
+    for (i = 0; i < n; i++) { var a = Math.max(Math.abs(L[i]), Math.abs(R[i])); out[i] = a; if (a > pk) pk = a; }
+    [L, R].forEach(function (x, ci) {
+      if (ci && L === R) return;
+      for (i = 0; i < n; i++) {
+        if (Math.abs(x[i]) < pk * 0.2 && Math.abs(x[i + 1] || 0) < pk * 0.2) continue;
+        for (f = 0; f < 3; f++) {
+          var s = 0, t = ISP[f];
+          for (k = 0; k < 12; k++) { var j = i + k - 5; if (loop) j = ((j % n) + n) % n; else if (j < 0 || j >= n) continue; s += x[j] * t[k]; }
+          s = Math.abs(s); if (s > out[i]) out[i] = s;
+          var nx = i + 1 < n ? i + 1 : loop ? 0 : i; if (s > out[nx]) out[nx] = s;
+        }
+      }
+    });
+    return out;
+  }
+  /* look-ahead limiter: gain curve for peaks[] * g under ceil. Never lets a peak through, and wraps around for loops. */
+  function limitCurve(peaks, g, ceil, sr, loop) {
+    var n = peaks.length, W = Math.max(2, Math.round(0.0015 * sr)), rel = Math.exp(-1 / (0.06 * sr)), pre = loop ? Math.round(0.5 * sr) : W;
+    var out = new Float32Array(n), dq = new Int32Array(W + 1), dv = new Float64Array(W + 1), h = 0, len = 0, C = W + 1;
+    var box = new Float64Array(W).fill(1), bi = 0, sum = W, cur = 1, min = 1;
+    for (var i = -pre - W; i < n + W - 1; i++) {
+      // i is the newest sample in the look-ahead window; the gain it settles is for sample i - W + 1
+      var j = loop ? ((i % n) + n) % n : i, p = j >= 0 && j < n ? peaks[j] * g : 0, v = p > ceil ? ceil / p : 1;
+      while (len && dv[(h + len - 1) % C] >= v) len--;
+      dq[(h + len) % C] = i; dv[(h + len) % C] = v; len++;
+      if (dq[h] <= i - W) { h = (h + 1) % C; len--; }
+      var m = dv[h]; cur = m < cur ? m : 1 - (1 - cur) * rel; if (cur > m) cur = m;
+      sum += cur - box[bi]; box[bi] = cur; if (++bi === W) bi = 0;
+      var o = i - W + 1; if (o >= 0 && o < n) { out[o] = sum / W; if (out[o] < min) min = out[o]; }
+    }
+    return { gain: out, min: min };
+  }
+  var MAX_PUSH = 6; // dB a sound may be driven into the limiter; more than this audibly flattens it
+  /* bring a sound to a loudness target in place, limiting peaks to the ceiling. Returns { loud, limit } */
+  function matchLoudness(L, R, sr, target, ceilDb, loop) {
+    var l0 = loudness(L, R, sr, loop); if (l0 === -Infinity) return { loud: l0, limit: 0 };
+    var n = L.length, ceil = dbToLin(ceilDb), pk = 0, i;
+    for (i = 0; i < n; i++) pk = Math.max(pk, Math.abs(L[i]), Math.abs(R[i]));
+    if (pk * dbToLin(target - l0) < ceil * 0.6) { // far enough below the ceiling that peaks between samples cannot matter
+      var q = dbToLin(target - l0); for (i = 0; i < n; i++) { L[i] *= q; R[i] *= q; } return { loud: target, limit: 0 };
+    }
+    var peaks = peakMap(L, R, loop); for (i = 0; i < n; i++) if (peaks[i] > pk) pk = peaks[i];
+    var top = ceilDb - 20 * Math.log10(pk) + MAX_PUSH, db = Math.min(target - l0, top), g = dbToLin(db), loud = l0 + db, lim = 0;
+    var oL = new Float32Array(n), oR = new Float32Array(n);
+    for (var it = 0; it < 8; it++) {
+      g = dbToLin(db);
+      var c = pk * g > ceil ? limitCurve(peaks, g, ceil, sr, loop) : null;
+      for (i = 0; i < n; i++) { var k = c ? g * c.gain[i] : g; oL[i] = L[i] * k; oR[i] = R[i] * k; }
+      if (!c) { loud = l0 + db; break; }
+      lim = -20 * Math.log10(c.min); loud = loudness(oL, oR, sr, loop);
+      var err = target - loud; if (Math.abs(err) < 0.05 || (err > 0 && db >= top)) break;
+      db = Math.min(db + err, top);
+    }
+    L.set(oL); R.set(oR);
+    return { loud: loud, limit: lim };
+  }
+
   /* ---------- render ---------- */
   function render(sound, opt) {
     opt = opt || {};
@@ -416,7 +506,8 @@
     }
     pk = 0;
     for (n = 0; n < total; n++) pk = Math.max(pk, Math.abs(L[n]), Math.abs(R[n]));
-    if (pk > 0 && M.norm != null) { var ng = dbToLin(M.norm) / pk; for (n = 0; n < total; n++) { L[n] *= ng; R[n] *= ng; } pk = dbToLin(M.norm); }
+    var byLoud = M.level === 'loud' && pk > 0;
+    if (pk > 0 && M.norm != null && !byLoud) { var ng = dbToLin(M.norm) / pk; for (n = 0; n < total; n++) { L[n] *= ng; R[n] *= ng; } pk = dbToLin(M.norm); }
     var len2 = total;
     if (!lp) {
       var th = pk * dbToLin(-70), last = 0;
@@ -427,16 +518,20 @@
       var fade = Math.min(len2, Math.round(0.008 * sr));
       for (i = 0; i < fade; i++) { var fg = i / fade; L[len2 - 1 - i] *= fg; R[len2 - 1 - i] *= fg; }
     }
+    var lv2 = byLoud ? matchLoudness(L, R, sr, M.loud, M.norm == null ? 0 : M.norm, !!lp) : { loud: loudness(L, R, sr, !!lp), limit: 0 };
+    if (byLoud) { pk = 0; for (n = 0; n < len2; n++) pk = Math.max(pk, Math.abs(L[n]), Math.abs(R[n])); }
     // short-term level: loudest 100 ms RMS window
     var W = Math.round(0.1 * sr), acc = 0, best = 0;
     for (n = 0; n < len2; n++) { var sq = (L[n] * L[n] + R[n] * R[n]) * 0.5; acc += sq; if (n >= W) { var o2 = n - W; acc -= (L[o2] * L[o2] + R[o2] * R[o2]) * 0.5; } best = Math.max(best, acc); }
     if (lp && len2 < W) best = acc;
     var rms = Math.sqrt(best / Math.min(W, len2));
-    return { L: L, R: R, sr: sr, spans: spans, peak: pk, rms: rms, mono: !!M.mono, loop: !!lp, duration: len2 / sr };
+    return { L: L, R: R, sr: sr, spans: spans, peak: pk, rms: rms, loud: lv2.loud, limit: lv2.limit, mono: !!M.mono, loop: !!lp, duration: len2 / sr };
   }
 
-  /* ---------- variation: a subtly different take, for round-robin playback ---------- */
-  function vary(sound, vseed, amt) {
+  /* ---------- variation: a subtly different take, for round-robin playback ----------
+     Takes differ in tone, not loudness: pass the original's render().loud as match to hold them to it.
+     Sounds already levelled by loudness hold their own target without it. */
+  function vary(sound, vseed, amt, match) {
     if (amt == null) amt = 0.5;
     var r = rng((vseed >>> 0) * 2654435761 + 7), s = JSON.parse(JSON.stringify(sound));
     function j(x) { return (r() * 2 - 1) * x * amt; }
@@ -444,6 +539,7 @@
     s.master = assign({}, MASTER, s.master);
     s.master.pitch += j(1.6);
     s.master.time *= 1 + j(0.12);
+    if (match != null && isFinite(match)) { s.master.level = 'loud'; s.master.loud = match; }
     s.layers.forEach(function (l) {
       l.gain += j(2.5);
       l.cut *= 1 + j(0.25);
@@ -458,10 +554,10 @@
   function encodeWav(res, opt) {
     opt = opt || {};
     var bits = opt.bits || 16, ch = opt.mono || res.mono ? 1 : 2, N = res.L.length, bps = bits / 8;
-    var data = N * ch * bps, buf = new ArrayBuffer(44 + data), v = new DataView(buf), p = 0;
+    var data = N * ch * bps, pad = data & 1, loop = res.loop && opt.loop !== false, buf = new ArrayBuffer(44 + data + (loop ? pad + 68 : pad)), v = new DataView(buf), p = 0;
     function s4(x) { for (var i = 0; i < 4; i++) v.setUint8(p++, x.charCodeAt(i)); }
     function u32(x) { v.setUint32(p, x, true); p += 4; } function u16(x) { v.setUint16(p, x, true); p += 2; }
-    s4('RIFF'); u32(36 + data); s4('WAVE'); s4('fmt '); u32(16); u16(bits === 32 ? 3 : 1); u16(ch); u32(res.sr);
+    s4('RIFF'); u32(buf.byteLength - 8); s4('WAVE'); s4('fmt '); u32(16); u16(bits === 32 ? 3 : 1); u16(ch); u32(res.sr);
     u32(res.sr * ch * bps); u16(ch * bps); u16(bits); s4('data'); u32(data);
     for (var n = 0; n < N; n++) {
       for (var c = 0; c < ch; c++) {
@@ -471,6 +567,10 @@
         else if (bits === 24) { var q = Math.round(x * 8388607); v.setUint8(p++, q & 255); v.setUint8(p++, (q >> 8) & 255); v.setUint8(p++, (q >> 16) & 255); }
         else { v.setInt16(p, Math.round(x * 32767), true); p += 2; }
       }
+    }
+    if (loop) { // sampler chunk: tells game engines and samplers that the whole file is one forward loop
+      p += pad; s4('smpl'); u32(60); u32(0); u32(0); u32(Math.round(1e9 / res.sr)); u32(60); u32(0); u32(0); u32(0); u32(1); u32(0);
+      u32(0); u32(0); u32(0); u32(N - 1); u32(0); u32(0);
     }
     return new Uint8Array(buf);
   }
@@ -509,7 +609,7 @@
     return b;
   }
 
-  var api = { render: render, vary: vary, newLayer: newLayer, newSound: newSound, rng: rng, encodeWav: encodeWav, zip: zip, toAudioBuffer: toAudioBuffer, COMMON: COMMON, TYPE_DEFAULTS: TYPE_DEFAULTS, MASTER: MASTER, version: '1.2' };
+  var api = { render: render, vary: vary, loudness: loudness, newLayer: newLayer, newSound: newSound, rng: rng, encodeWav: encodeWav, zip: zip, toAudioBuffer: toAudioBuffer, COMMON: COMMON, TYPE_DEFAULTS: TYPE_DEFAULTS, MASTER: MASTER, version: '1.3' };
   root.SFXEngine = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof self !== 'undefined' ? self : this);

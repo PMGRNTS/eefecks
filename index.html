@@ -86,7 +86,9 @@
       <h3>Sample rate</h3><div class="seg" id="xsr"><button data-v="44100">44.1 kHz</button><button data-v="48000">48 kHz</button></div>
       <h3>Bit depth</h3><div class="seg" id="xbits"><button data-v="16">16-bit</button><button data-v="24">24-bit</button><button data-v="32">32 float</button></div>
       <div style="display:grid;gap:6px;margin-top:12px">
-        <button class="btn pri" id="xwav">Download WAV</button>
+        <button class="btn pri" id="xgodot">Send to Godot</button>
+        <div class="row gd"><span id="gdir"></span><button class="btn" id="gpick">Choose folder</button></div>
+        <button class="btn" id="xwav">Download WAV</button>
         <button class="btn" id="xpack">Download variation pack</button>
         <button class="btn" id="xkit">Download game kit (engine + presets)</button>
         <div class="row"><button class="btn" id="xcopy" style="flex:1">Copy preset JSON</button><button class="btn" id="ximp" style="flex:1">Import JSON</button></div>
@@ -107,6 +109,7 @@
 
 <script src="js/sfx-engine.js"></script>
 <script src="js/generators.js"></script>
+<script src="js/godot.js"></script>
 <script src="js/app.js"></script>
 </body>
 </html>
